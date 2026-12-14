@@ -2243,12 +2243,25 @@ class GoogleMapsDriver:
                 return None
             if "show place lists details" in normalized_text:
                 return candidate
-            # With one saved list the Save button itself reads "Saved in <list>"
-            # and precedes the details control; clicking it opens the
-            # Save-to-list menu instead of the note editor.
-            if fallback is None and ("add note" in normalized_text or "saved in" in normalized_text):
+            if fallback is None and "add note" in normalized_text:
                 fallback = candidate
-        return fallback
+        if fallback is not None:
+            return fallback
+        # The saved-in summary card inside the "Saved in" group opens the
+        # per-list note editor. A bare button labelled "Saved in <list>" is
+        # the place's Save control: clicking it opens the Save-to-list menu,
+        # so it is never used as the expand control.
+        summary = page.locator(
+            "div[role='main'] [role='group'][aria-label*='Saved in' i] button, "
+            "div[role='main'] [role='group'][aria-label*='Saved in' i] [role='button']"
+        )
+        try:
+            for index in range(min(await summary.count(), 10)):
+                if await summary.nth(index).is_visible():
+                    return summary.nth(index)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
 
     async def _click_place_panel_details_control_via_js(self, *, page: Any) -> bool:
         try:
