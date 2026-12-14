@@ -3,7 +3,12 @@ set -eu
 
 uv run python tools/scan_sensitive_fixtures.py --staged
 uv run python tools/scan_sensitive_fixtures.py --all
-uv run python -m unittest \
+# git exports GIT_DIR/GIT_INDEX_FILE to hooks; the scanner tests create
+# throwaway repos and must not inherit them (they reinitialized the shared
+# repo as bare on 2026-12-13).
+env -u GIT_DIR -u GIT_INDEX_FILE -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_PREFIX \
+  -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  uv run python -m unittest \
   tests.test_real_html_fixtures_google_maps \
   tests.test_import_real_html_fixture_tool \
   tests.test_sensitive_fixture_scanner

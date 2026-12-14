@@ -30,7 +30,9 @@ _LISTING_CARD_SELECTOR = "div.card__menu:not(.section-nearby-restaurants div.car
 _RESTAURANT_TITLE_SELECTOR = "h3.card__menu-content--title"
 _CARD_FOOTER_SCORE_SELECTOR = "div.card__menu-footer--score"
 _DISTINCTION_ICON_SELECTOR = "span.distinction-icon"
-_CARD_LINK_SELECTOR = "a"
+# Cards with online booking put a placeholder booking link ("/en/tw/null/null/
+# restaurants?id=...") before the real restaurant link, so prefer the latter.
+_CARD_LINK_SELECTOR = 'a[href*="/restaurant/"]'
 _EXPLICIT_COUNTRY_MARKERS_BY_CODE = {
     "at": ("austria", "奧地利"),
     "br": ("brazil", "巴西"),
@@ -400,7 +402,7 @@ def _extract_location_price_and_cuisine(listing_card: Any) -> tuple[str, str, st
 def _extract_restaurant_url(listing_card: Any) -> str:
     """Extract absolute Michelin restaurant URL from card link."""
 
-    card_link_tag = listing_card.select_one(_CARD_LINK_SELECTOR)
+    card_link_tag = listing_card.select_one(_CARD_LINK_SELECTOR) or listing_card.select_one("a")
     relative_restaurant_url = extract_href(card_link_tag)
     if not relative_restaurant_url:
         return ""
