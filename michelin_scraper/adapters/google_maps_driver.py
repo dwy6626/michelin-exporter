@@ -4206,9 +4206,13 @@ _SAVED_IN_STATE_JS = """() => {
 
 @dataclass(frozen=True)
 class _SavedInState:
-    names: frozenset[str] | None
-    count: int | None
+    names: frozenset[str]  # list names visible in the summary label
+    count: int | None  # from the Save button: "Saved (n)", "Saved in <list>", "Save"
     raw: str
+
+    @property
+    def complete(self) -> bool:
+        return self.count is not None and len(self.names) == self.count
 
 
 def _parse_saved_in_state(group_label: str, button_labels: list[str]) -> _SavedInState:
@@ -4227,36 +4231,43 @@ def _parse_saved_in_state(group_label: str, button_labels: list[str]) -> _SavedI
         else:
             continue
         break
-    names: frozenset[str] | None
-    if not group_label:
-        names = frozenset() if count in (None, 0) else None
-    elif quoted := re.findall(r"「(.*?)」", group_label):
+    if quoted := re.findall(r"「(.*?)」", group_label):
         names = frozenset(quoted)
     elif group_label.startswith("Saved in "):
         names = frozenset(part.strip() for part in group_label[len("Saved in "):].split(" & "))
     else:
-        names = None
-    if names is not None and count is not None and len(names) != count:
-        names = None  # summarized label ("A, B and 2 more"): names are not reliable
+        names = frozenset()
+    if count is None and not group_label:
+        count = 0
     return _SavedInState(names=names, count=count, raw=f"{group_label} | count={count}")
 
 
 def _saved_in_guard_violation(before: _SavedInState, after: _SavedInState, list_name: str) -> str | None:
-    """Return why a single-list write is unsafe, or None when only the target changed."""
+    """Return why a single-list write is unsafe, or None when only the target changed.
+
+    The Save button count is the reliable signal (the summary label can omit
+    lists, e.g. while list details are expanded); visible names add detail.
+    """
 
     target = " ".join(list_name.split())
-    if before.names is not None and after.names is not None:
-        if target in before.names and target not in after.names:
-            return f"target list removed: {target}"
-        added = sorted(after.names - before.names - {target})
+    if before.count is None or after.count is None:
+        return None if before.raw == after.raw else "saved-in count unreadable"
+    if before.complete:
+        expected = before.count + (0 if target in before.names else 1)
+        unexpected = sorted(after.names - before.names - {target})
+        if unexpected:
+            return f"other list added: {unexpected}"
+    elif target in before.names:
+        expected = before.count
+    else:
+        expected = before.count  # target membership unknown: only an unchanged count is provably safe
+    if after.count != expected:
+        return f"saved-in count {before.count} -> {after.count}, expected {expected}; now visible: {sorted(after.names)}"
+    if before.complete and after.complete:
         removed = sorted(before.names - after.names - {target})
-        if added or removed:
-            return f"added={added} removed={removed}"
-        return None
-    # Names unreadable on one side: only an identical summary is provably safe.
-    if before.raw == after.raw:
-        return None
-    return "saved-in summary changed and cannot be verified list by list"
+        if removed or target not in after.names:
+            return f"list removed: {removed or [target]}"
+    return None
 
 
 def _normalize_text_for_matching(text: str) -> str:
