@@ -730,7 +730,8 @@ class GoogleMapsSyncWriterTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(captured.exception.added_count_by_level["one-star"], 0)
             self.assertEqual(captured.exception.skipped_count_by_level["one-star"], 0)
 
-    async def test_sync_rows_by_level_records_added_when_note_write_fails_after_place_saved(self) -> None:
+    async def test_note_write_failure_after_place_saved_is_a_failed_row(self) -> None:
+        """Incident 2026-12-14: an unwritten required note was recorded as synced/ADDED."""
         with tempfile.TemporaryDirectory() as temp_dir:
             fake_driver = FakeDriver()
             writer = self._build_writer(temp_dir, on_missing_list="stop", driver=fake_driver)
@@ -743,22 +744,21 @@ class GoogleMapsSyncWriterTests(unittest.IsolatedAsyncioTestCase):
                 ),
             }
             fake_driver.save_error = GoogleMapsNoteWriteError(
-                "Unable to verify note text persisted in the save surface after retry. "
-                "Place saved before note failure: yes.",
+                "Unable to verify note text persisted from the place panel save state.",
                 place_saved=True,
             )
 
-            result = await writer.sync_rows_by_level(
-                {
-                    "one-star": [
-                        {"Name": "Alpha", "City": "Taipei", "Cuisine": "Jiangzhe"},
-                    ]
-                }
-            )
+            with self.assertRaises(GoogleMapsRowSyncFailFastError) as captured:
+                await writer.sync_rows_by_level(
+                    {
+                        "one-star": [
+                            {"Name": "Alpha", "City": "Taipei", "Cuisine": "Jiangzhe"},
+                        ]
+                    }
+                )
 
-            self.assertEqual(result.added_count_by_level["one-star"], 1)
-            self.assertEqual(result.skipped_count_by_level["one-star"], 0)
-            self.assertEqual(len(result.failed_items), 0)
+            self.assertTrue(captured.exception.failure.reason.startswith("NoteWriteFailed:"))
+            self.assertEqual(captured.exception.added_count_by_level["one-star"], 0)
 
     async def test_sync_rows_by_level_treats_place_already_saved_as_success_after_note_write_retry(
         self,
@@ -833,85 +833,6 @@ class GoogleMapsSyncWriterTests(unittest.IsolatedAsyncioTestCase):
                 fake_driver.save_calls[1][1],
                 "2025 | Bib Gourmand | Taiwanese | updated 2026-05-01\nAuthentic Cuisine",
             )
-
-    async def test_sync_rows_by_level_does_not_retry_note_failure_when_place_already_saved(
-        self,
-    ) -> None:
-        """Regression test: if note verification fails after the save was applied,
-        do not retry the save path and risk duplicating or reprocessing the row."""
-        with tempfile.TemporaryDirectory() as temp_dir:
-            fake_driver = FakeDriver()
-            writer = GoogleMapsSyncWriter(
-                user_data_dir=Path(temp_dir) / "profile",
-                headless=True,
-                sync_delay_seconds=0,
-                max_save_retries=1,  # allow one retry
-                list_name_template="{scope}|{level}",
-                list_name_prefix="",
-                on_missing_list="stop",
-                ignore_existing_lists_check=False,
-                updated_on="2026-05-01",
-                driver=fake_driver,
-            )
-            await writer.initialize_run(scope_name="Taiwan", level_slugs=("bib-gourmand",))
-
-            search_call_count = 0
-
-            async def search_ok_then_transient_error(query: str) -> PlaceCandidate | None:
-                nonlocal search_call_count
-                search_call_count += 1
-                if search_call_count <= 1:
-                    # Attempt 1: search succeeds.
-                    fake_driver.queries.append(query)
-                    return PlaceCandidate(
-                        name="\u963f\u7f8e\u98ef\u5e97",
-                        address="Tainan City",
-                        category="Restaurant",
-                    )
-                # Attempt 2: search times out.
-                fake_driver.queries.append(query)
-                raise GoogleMapsTransientError(
-                    "Timed out waiting for Google Maps search outcome"
-                )
-
-            fake_driver.search_and_open_first_result = search_ok_then_transient_error  # type: ignore[method-assign]
-
-            save_call_count = 0
-
-            async def save_note_fail_on_first(list_name: str, note_text: str = "") -> bool:
-                nonlocal save_call_count
-                fake_driver.save_calls.append((list_name, note_text))
-                save_call_count += 1
-                if save_call_count == 1:
-                    raise GoogleMapsNoteWriteError(
-                        "Unable to verify note text persisted",
-                        place_saved=True,
-                    )
-                return True
-
-            fake_driver.save_current_place_to_list = save_note_fail_on_first  # type: ignore[method-assign]
-
-            result = await writer.sync_rows_by_level(
-                {
-                    "bib-gourmand": [
-                        {
-                            "Name": "\u963f\u7f8e\u98ef\u5e97",
-                            "GuideYear": "2025",
-                            "City": "Tainan",
-                            "Cuisine": "Taiwanese",
-                            "Description": "Authentic Cuisine",
-                        }
-                    ]
-                }
-            )
-
-            # The place was saved in attempt 1 and note verification failed. The row
-            # should be treated as added without a second search/save attempt.
-            self.assertEqual(len(result.failed_items), 0)
-            self.assertEqual(result.added_count_by_level["bib-gourmand"], 1)
-            self.assertEqual(result.skipped_count_by_level["bib-gourmand"], 0)
-            self.assertEqual(search_call_count, 1)
-            self.assertEqual(save_call_count, 1)
 
     async def test_sync_rows_by_level_continues_real_fude_xiaoguan_queries_after_transient(self) -> None:
         failure_row = _load_target_failure_row("福德小館")

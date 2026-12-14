@@ -63,6 +63,10 @@ class GoogleMapsPlaceAlreadySavedError(GoogleMapsError):
     """Raised when the current place is already saved in the target list."""
 
 
+class GoogleMapsListGuardError(GoogleMapsError):
+    """Raised when a row write changed a list other than its target; abort the run."""
+
+
 class GoogleMapsNoteWriteError(GoogleMapsError):
     """Raised when note text is requested but cannot be written."""
 
@@ -736,6 +740,58 @@ class GoogleMapsDriver:
         )
 
     async def save_current_place_to_list(self, list_name: str, note_text: str = "") -> bool:
+        """Save the open place into one list; abort if any other list membership changed."""
+
+        page = await self._require_page()
+        if not self._supports_dom_waits(page):
+            return await self._save_current_place_to_list_unguarded(list_name, note_text)
+        before = await self._read_saved_in_state(page)
+        if before is None:
+            raise GoogleMapsListGuardError(
+                "Cannot read the place panel's saved-in lists before writing; refusing to write."
+            )
+        try:
+            result = await self._save_current_place_to_list_unguarded(list_name, note_text)
+        except GoogleMapsError as exc:
+            await self._assert_only_target_list_changed(page, before, list_name, cause=exc)
+            raise
+        await self._assert_only_target_list_changed(page, before, list_name)
+        return result
+
+    async def _read_saved_in_state(self, page: Any) -> "_SavedInState | None":
+        try:
+            raw = await page.evaluate(_SAVED_IN_STATE_JS)
+        except Exception:  # noqa: BLE001
+            return None
+        if not raw:
+            return None
+        return _parse_saved_in_state(str(raw.get("group") or ""), [str(x) for x in raw.get("buttons") or []])
+
+    async def _assert_only_target_list_changed(
+        self, page: Any, before: "_SavedInState", list_name: str, *, cause: BaseException | None = None,
+    ) -> None:
+        violation = "saved-in lists unreadable after write"
+        after = None
+        # The panel label can lag a legitimate add by a moment; a wrong toggle
+        # does not go away by waiting, so a short settle cannot hide it.
+        for _ in range(8):
+            after = await self._read_saved_in_state(page)
+            violation = (
+                _saved_in_guard_violation(before, after, list_name)
+                if after is not None else "saved-in lists unreadable after write"
+            )
+            if violation is None:
+                return
+            await page.wait_for_timeout(400)
+        message = (
+            f"List guard: writing to '{list_name}' changed other saved lists ({violation}). "
+            f"before={before.raw!r} after={after.raw if after else None!r}. Aborting run."
+        )
+        if cause is not None:
+            raise GoogleMapsListGuardError(message) from cause
+        raise GoogleMapsListGuardError(message)
+
+    async def _save_current_place_to_list_unguarded(self, list_name: str, note_text: str = "") -> bool:
         """Save currently opened place into a specific list."""
         import logging as _logging
         _log = _logging.getLogger(__name__)
@@ -1261,7 +1317,7 @@ class GoogleMapsDriver:
         step: str,
         timeout_ms: int | None = None,
         error_type: type[GoogleMapsError] = GoogleMapsTransientError,
-        allow_force_click: bool = False,
+        escape_overlay_retry: bool = False,
     ) -> None:
         async def _action() -> None:
             if timeout_ms is None:
@@ -1277,21 +1333,33 @@ class GoogleMapsDriver:
                 error_type=error_type,
             )
         except error_type as click_error:
-            if not allow_force_click or not self._is_retryable_click_error(click_error):
+            # Never force-click: a forced click lands on whatever covers the
+            # control. With the Save-to-list menu open that toggles an
+            # unrelated list row. Close the overlay and retry normally once.
+            if not escape_overlay_retry or not self._is_retryable_click_error(click_error):
                 raise
-
-            async def _force_action() -> None:
-                if timeout_ms is None:
-                    await locator.click(force=True)
-                    return
-                await locator.click(timeout=timeout_ms, force=True)
-
-            await self._run_browser_step(
+            if not await self._is_save_overlay_visible(page):
+                raise
+            await self._press_keyboard(
                 page=page,
-                step=f"{step}.force_click",
-                action=_force_action,
+                key="Escape",
+                step=f"{step}.close_save_overlay",
                 error_type=error_type,
             )
+            await self._wait_for_timeout(page, self._UI_ACTION_POLL_INTERVAL_MS, step=f"{step}.after_escape")
+            await self._run_browser_step(
+                page=page,
+                step=f"{step}.retry_after_escape",
+                action=_action,
+                error_type=error_type,
+            )
+
+    async def _is_save_overlay_visible(self, page: Any) -> bool:
+        if not hasattr(page, "locator"):
+            return False
+        if await self._is_any_selector_visible(page, ("[role='menu']",), timeout_ms=80):
+            return True
+        return await self._is_save_dialog_visible(page)
 
     def _is_retryable_click_error(self, error: BaseException) -> bool:
         normalized_error = _normalize_text_for_matching(str(error))
@@ -1351,7 +1419,7 @@ class GoogleMapsDriver:
                     step=f"search.open_result({query}, index={result_index})",
                     timeout_ms=self._SEARCH_RESULT_CLICK_TIMEOUT_MS,
                     error_type=GoogleMapsTransientError,
-                    allow_force_click=True,
+                    escape_overlay_retry=True,
                 )
                 await self._wait_for_timeout(
                     page,
@@ -1676,7 +1744,7 @@ class GoogleMapsDriver:
                     step=f"save.click_save_control({list_name})",
                     timeout_ms=self._SAVE_CONTROL_CLICK_TIMEOUT_MS,
                     error_type=GoogleMapsTransientError,
-                    allow_force_click=True,
+                    escape_overlay_retry=True,
                 )
                 await self._wait_for_timeout(
                     page,
@@ -2117,8 +2185,9 @@ class GoogleMapsDriver:
                 page=page,
                 locator=expand_control,
                 step=f"save.expand_place_panel_note_editor({list_name})",
+                timeout_ms=self._SAVE_CONTROL_CLICK_TIMEOUT_MS,
                 error_type=GoogleMapsTransientError,
-                allow_force_click=True,
+                escape_overlay_retry=True,
             )
             await self._wait_for_timeout(
                 page,
@@ -2161,6 +2230,7 @@ class GoogleMapsDriver:
             candidate_count = min(await locator_group.count(), 40)
         except Exception:  # noqa: BLE001
             return None
+        fallback = None
         for index in range(candidate_count):
             candidate = locator_group.nth(index)
             try:
@@ -2171,13 +2241,14 @@ class GoogleMapsDriver:
             normalized_text = await self._normalized_locator_text(candidate)
             if "hide place lists details" in normalized_text:
                 return None
-            if (
-                "show place lists details" in normalized_text
-                or "add note" in normalized_text
-                or "saved in" in normalized_text
-            ):
+            if "show place lists details" in normalized_text:
                 return candidate
-        return None
+            # With one saved list the Save button itself reads "Saved in <list>"
+            # and precedes the details control; clicking it opens the
+            # Save-to-list menu instead of the note editor.
+            if fallback is None and ("add note" in normalized_text or "saved in" in normalized_text):
+                fallback = candidate
+        return fallback
 
     async def _click_place_panel_details_control_via_js(self, *, page: Any) -> bool:
         try:
@@ -4119,6 +4190,73 @@ def _is_page_closed(page: Any) -> bool:
         return bool(page.is_closed())
     except Exception:  # noqa: BLE001
         return True
+
+
+_SAVED_IN_STATE_JS = """() => {
+  const title = document.querySelector('h1.DUwDvf');
+  const main = title ? title.closest("div[role='main']") : document.querySelector("div[role='main']");
+  if (!main) return null;
+  const group = Array.from(main.querySelectorAll("[role='group'][aria-label]"))
+    .map(e => e.getAttribute('aria-label')).find(l => /^(Saved in |已儲存至|已儲存於)/.test(l)) || '';
+  const buttons = Array.from(main.querySelectorAll('button[aria-label]')).map(b => b.getAttribute('aria-label'))
+    .filter(l => /^(Save|Saved|儲存|已儲存)/.test(l));
+  return {group, buttons};
+}"""
+
+
+@dataclass(frozen=True)
+class _SavedInState:
+    names: frozenset[str] | None
+    count: int | None
+    raw: str
+
+
+def _parse_saved_in_state(group_label: str, button_labels: list[str]) -> _SavedInState:
+    """Parse the place panel's saved-in summary (English or zh-TW)."""
+
+    group_label = " ".join(group_label.split())
+    count: int | None = None
+    for label in button_labels:
+        label = " ".join(label.split())
+        if match := re.fullmatch(r"(?:Saved|已儲存) \((\d+)\)", label):
+            count = int(match[1])
+        elif label.startswith(("Saved in ", "已儲存於", "已儲存至")):
+            count = 1
+        elif label in ("Save", "儲存"):
+            count = 0
+        else:
+            continue
+        break
+    names: frozenset[str] | None
+    if not group_label:
+        names = frozenset() if count in (None, 0) else None
+    elif quoted := re.findall(r"「(.*?)」", group_label):
+        names = frozenset(quoted)
+    elif group_label.startswith("Saved in "):
+        names = frozenset(part.strip() for part in group_label[len("Saved in "):].split(" & "))
+    else:
+        names = None
+    if names is not None and count is not None and len(names) != count:
+        names = None  # summarized label ("A, B and 2 more"): names are not reliable
+    return _SavedInState(names=names, count=count, raw=f"{group_label} | count={count}")
+
+
+def _saved_in_guard_violation(before: _SavedInState, after: _SavedInState, list_name: str) -> str | None:
+    """Return why a single-list write is unsafe, or None when only the target changed."""
+
+    target = " ".join(list_name.split())
+    if before.names is not None and after.names is not None:
+        if target in before.names and target not in after.names:
+            return f"target list removed: {target}"
+        added = sorted(after.names - before.names - {target})
+        removed = sorted(before.names - after.names - {target})
+        if added or removed:
+            return f"added={added} removed={removed}"
+        return None
+    # Names unreadable on one side: only an identical summary is provably safe.
+    if before.raw == after.raw:
+        return None
+    return "saved-in summary changed and cannot be verified list by list"
 
 
 def _normalize_text_for_matching(text: str) -> str:

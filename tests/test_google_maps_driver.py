@@ -1295,3 +1295,44 @@ class GoogleMapsDriverContractTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SaveListIncidentRegressionTests(unittest.IsolatedAsyncioTestCase):
+    """Incident 2026-12-14: forced clicks under the Save-to-list menu toggled unrelated lists."""
+
+    async def test_intercepted_click_closes_save_menu_and_never_force_clicks(self) -> None:
+        driver = GoogleMapsDriver(
+            GoogleMapsDriverConfig(user_data_dir=Path("/tmp/michelin-driver-contract"), headless=True, sync_delay_seconds=0)
+        )
+        clicks: list[dict[str, Any]] = []
+
+        class _CoveredLocator:
+            async def click(self, **kwargs: Any) -> None:
+                clicks.append(kwargs)
+                if len(clicks) == 1:
+                    raise RuntimeError("Locator.click: Timeout 3000ms exceeded. <div role=menu> intercepts pointer events")
+
+        with (
+            patch.object(driver, "_summarize_browser_state_for_debug", AsyncMock(return_value="")),
+            patch.object(driver, "_is_save_overlay_visible", AsyncMock(return_value=True)),
+            patch.object(driver, "_press_keyboard", AsyncMock()) as press,
+            patch.object(driver, "_wait_for_timeout", AsyncMock()),
+        ):
+            await driver._click_locator(
+                page=object(), locator=_CoveredLocator(), step="save.expand", timeout_ms=3000, escape_overlay_retry=True,
+            )
+
+        self.assertEqual(len(clicks), 2)
+        self.assertFalse(any(call.get("force") for call in clicks))
+        self.assertEqual(press.await_args.kwargs["key"], "Escape")
+
+    def test_list_guard_rejects_unrelated_list_added_while_rewriting_note(self) -> None:
+        from michelin_scraper.adapters.google_maps_driver import _parse_saved_in_state, _saved_in_guard_violation
+
+        before = _parse_saved_in_state("Saved in Stars List", ["Saved in Stars List"])
+        after = _parse_saved_in_state("已儲存至「Hotel List」和「Stars List」", ["已儲存 (2)"])
+        added = _parse_saved_in_state("Saved in Bib List & Stars List", ["Saved (2)"])
+
+        self.assertIn("Hotel List", _saved_in_guard_violation(before, after, "Stars List") or "")
+        self.assertIsNone(_saved_in_guard_violation(before, before, "Stars List"))
+        self.assertIsNone(_saved_in_guard_violation(_parse_saved_in_state("Saved in Bib List", ["Saved in Bib List"]), added, "Stars List"))
